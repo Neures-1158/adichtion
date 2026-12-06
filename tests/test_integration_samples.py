@@ -34,14 +34,11 @@ def test_all_files_parse_by_the_grammar():
             walk = f.walk_subblocks()
             assert [(s.offset, s.body_size) for s in walk] == [(s.offset, s.body_size) for s in f.index.subblocks]
             for rec in f.records:
-                assert rec.info.channels and all(cr.units is not None for cr in rec.info.channels)
-                assert [b.ticks for b in rec.info.channels[0].blocks] == rec.block_ticks
-            for ch in range(f.n_channels):
-                u = f.units_for(ch)
-                assert u.has_lsb and u.lsb > 0
-                if f.chart.setups:                                   # v29: the XML range and the LSB agree
-                    if f.index.channel_dtype(ch) == "int16":
-                        assert f.chart.setups[ch].range_volts == pytest.approx(f.range_volts(ch))
+                for cr in rec.info.channels:
+                    assert [b.ticks for b in cr.blocks] == rec.block_ticks
+                    assert cr.units is not None and cr.units.has_lsb and cr.units.lsb > 0
+                    if cr.setup and cr.dtype == "int16":
+                        assert cr.setup.range_volts == pytest.approx(f.range_volts(cr.channel, rec.index))
 
 
 def test_block_min_max_match_the_stored_index():
@@ -51,8 +48,9 @@ def test_block_min_max_match_the_stored_index():
     for path in sample_files():
         with AdichtFile(path, cache_blocks=4) as f:
             for rec in f.records:
-                for ch in range(f.n_channels):
-                    for b, blk in enumerate(f.channel_record(rec.index, ch).blocks):
+                for cr in rec.info.channels:
+                    ch = cr.channel
+                    for b, blk in enumerate(cr.blocks):
                         x = f.decode_block(rec.index, b, ch)
                         mn, mx = float(x.min()), float(x.max())
                         if x.dtype == np.int32:

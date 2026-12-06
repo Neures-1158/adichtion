@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Read .adicht records with disabled channel slots while preserving channel
+  numbers, calibrated samples and comments. Exports keep the column layout
+  across records and leave missing samples as NaN.
+
 ## [1.1.0] – 2026-11-17
 
 A file that is damaged or cut short now always gives an `adichtion.AdichtionError` instead of an arbitrary error,

@@ -257,84 +257,111 @@ class SubBlockIndex:
     """Maps ``(record, block, channel)`` to sub-blocks.
 
     ``blocks_per_record`` gives the tick count of every block of every record
-    (from the Map stream).  The channel count is derived: the number of
-    sub-blocks must be ``n_channels * total_blocks``.
+    (from the Map stream). A sequential Map also gives the active channel slots
+    of each record. The legacy scan falls back to a fixed channel count derived
+    from the total number of sub-blocks.
     """
 
     def __init__(self, subblocks: Sequence[SubBlock], blocks_per_record: Sequence[Sequence[int]],
-                 channel_dtypes: Optional[Sequence[str]] = None):
+                 channel_dtypes: Optional[Sequence[str]] = None, *, n_channels: Optional[int] = None,
+                 record_dtypes: Optional[Sequence[dict[int, str]]] = None):
         self.subblocks = list(subblocks)
         self.blocks_per_record = [list(b) for b in blocks_per_record]
-        total_blocks = sum(len(b) for b in self.blocks_per_record)
-        if total_blocks == 0 or len(self.subblocks) % total_blocks:
-            raise BlocksFormatError(
-                f"{len(self.subblocks)} sub-blocks cannot be divided over {total_blocks} blocks")
-        self.n_channels = len(self.subblocks) // total_blocks
-        # first sub-block index of every record
+        if n_channels is None:
+            total_blocks = sum(len(b) for b in self.blocks_per_record)
+            if total_blocks == 0 or len(self.subblocks) % total_blocks:
+                raise BlocksFormatError(
+                    f"{len(self.subblocks)} sub-blocks cannot be divided over {total_blocks} blocks")
+            n_channels = len(self.subblocks) // total_blocks
+        self.n_channels = n_channels
+        dense = {ch: ch for ch in range(n_channels)}
+        self._record_slots = ([{ch: i for i, ch in enumerate(dtypes)} for dtypes in record_dtypes]
+                              if record_dtypes is not None else [dense] * len(self.blocks_per_record))
+        self._stored_channels = {
+            ch for blocks, slots in zip(self.blocks_per_record, self._record_slots) if blocks for ch in slots
+        }
         self._record_base: list[int] = []
         base = 0
-        for blocks in self.blocks_per_record:
+        for blocks, slots in zip(self.blocks_per_record, self._record_slots):
             self._record_base.append(base)
-            base += len(blocks) * self.n_channels
-        self._fix_unpacked_dtypes(channel_dtypes)
+            base += len(blocks) * len(slots)
+        if base != len(self.subblocks):
+            raise BlocksFormatError("channel slots do not match the number of stored sub-blocks")
+        self._fix_unpacked_dtypes(channel_dtypes, record_dtypes)
         self._check_sample_counts()
 
-    def _fix_unpacked_dtypes(self, channel_dtypes: Optional[Sequence[str]]) -> None:
-        """Unpacked sub-blocks carry no 32-bit flag; give them the data type of
-        their channel (from the Map stream, else from the channel's packed
-        sub-blocks) so that ``n_samples`` and ``is_float`` are right."""
-        for ch in range(self.n_channels):
-            if channel_dtypes is not None and ch < len(channel_dtypes):
-                is_float = channel_dtypes[ch] == "float32"
-            else:
-                packed = [sb for r in range(len(self.blocks_per_record))
-                          for sb in self.channel_subblocks(r, ch) if sb.is_packed]
-                if not packed:
+    def _fix_unpacked_dtypes(self, channel_dtypes: Optional[Sequence[str]],
+                             record_dtypes: Optional[Sequence[dict[int, str]]]) -> None:
+        """Unpacked float32 sub-blocks carry no 32-bit flag. Use the record's
+        Map type, or the channel's packed blocks on a legacy parse."""
+        if record_dtypes is None:
+            dtypes = {}
+            for ch in self._stored_channels:
+                if channel_dtypes is not None and ch < len(channel_dtypes):
+                    dtypes[ch] = channel_dtypes[ch]
+                else:
+                    packed = (sb for r in range(len(self.blocks_per_record))
+                              for sb in self.channel_subblocks(r, ch) if sb.is_packed)
+                    first = next(packed, None)
+                    if first is not None:
+                        dtypes[ch] = first.dtype
+            record_dtypes = [dtypes] * len(self.blocks_per_record)
+        for r, dtypes in enumerate(record_dtypes):
+            slots = self._record_slots[r]
+            for ch, dtype in dtypes.items():
+                if dtype != "float32":
                     continue
-                is_float = packed[0].is_float
-            if not is_float:
-                continue
-            for r in range(len(self.blocks_per_record)):
+                i0 = self._record_base[r] + slots[ch]
                 for b in range(len(self.blocks_per_record[r])):
-                    i = self._record_base[r] + b * self.n_channels + ch
+                    i = i0 + b * len(slots)
                     sb = self.subblocks[i]
                     if not sb.is_packed and not sb.is_float:
                         self.subblocks[i] = replace(sb, flags=sb.flags | FLAG_32BIT, n_samples=sb.body_size // 4)
 
     def _check_sample_counts(self) -> None:
         for r, blocks in enumerate(self.blocks_per_record):
+            slots = self._record_slots[r]
             for b, ticks in enumerate(blocks):
-                for ch in range(self.n_channels):
-                    sb = self.get(r, b, ch)
-                    if sb.n_samples % ticks and ticks % sb.n_samples:
+                base = self._record_base[r] + b * len(slots)
+                for ch, position in slots.items():
+                    sb = self.subblocks[base + position]
+                    if sb.n_samples <= 0 or ticks <= 0 or (sb.n_samples % ticks and ticks % sb.n_samples):
                         raise BlocksFormatError(
                             f"record {r} block {b} channel {ch}: {sb.n_samples} samples for {ticks} ticks")
 
-    def get(self, record: int, block: int, channel: int) -> SubBlock:
-        return self.subblocks[self._record_base[record] + block * self.n_channels + channel]
+    def get(self, record: int, block: int, channel: int) -> Optional[SubBlock]:
+        slots = self._record_slots[record]
+        position = slots.get(channel)
+        if position is None:
+            return None
+        return self.subblocks[self._record_base[record] + block * len(slots) + position]
 
     def channel_subblocks(self, record: int, channel: int) -> list[SubBlock]:
-        return [self.get(record, b, channel) for b in range(len(self.blocks_per_record[record]))]
+        slots = self._record_slots[record]
+        position = slots.get(channel)
+        if position is None:
+            return []
+        start = self._record_base[record] + position
+        stride = len(slots)
+        return self.subblocks[start:start + len(self.blocks_per_record[record]) * stride:stride]
 
     def channel_dtype(self, channel: int) -> str:
-        """``"float32"`` if any sub-block of the channel is 32-bit, else ``"int16"``
-        (decided once per channel: the sub-blocks do not change after opening)."""
+        """Float32 when any sub-block of the channel is 32-bit, int16 otherwise,
+        or "none" for a slot that has no stored data in any record."""
         memo = self.__dict__.setdefault("_dtype_memo", {})
         if channel not in memo:
-            memo[channel] = "int16"
-            for r in range(len(self.blocks_per_record)):
-                if any(self.get(r, b, channel).is_float for b in range(len(self.blocks_per_record[r]))):
-                    memo[channel] = "float32"
-                    break
+            memo[channel] = "none"
+            if self.has_data(channel):
+                is_float = any(sb.is_float for r in range(len(self.blocks_per_record))
+                               for sb in self.channel_subblocks(r, channel))
+                memo[channel] = "float32" if is_float else "int16"
         return memo[channel]
 
     def samples_per_tick(self, record: int, channel: int) -> float:
-        """Sampling rate of the channel relative to the record's tick rate."""
+        """Sampling rate relative to the record's tick rate, or zero for an inactive slot."""
         blocks = self.blocks_per_record[record]
-        if not blocks:
-            return 1.0
-        sb = self.get(record, 0, 0 if self.n_channels == 0 else channel)
-        return sb.n_samples / blocks[0]
+        sb = self.get(record, 0, channel) if blocks else None
+        return sb.n_samples / blocks[0] if sb is not None else 0.0
 
     def tick_to_sample(self, record: int, channel: int, tick: int) -> int:
         """Number of the channel's samples before ``tick`` (rounded; every channel of
@@ -342,5 +369,5 @@ class SubBlockIndex:
         return int(round(tick * self.samples_per_tick(record, channel)))
 
     def has_data(self, channel: int) -> bool:
-        """Every channel of a ``.adicht`` file stores its samples."""
-        return 0 <= channel < self.n_channels
+        """Whether the channel stores samples in at least one record."""
+        return channel in self._stored_channels

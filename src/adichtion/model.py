@@ -169,7 +169,7 @@ class ChartData:
     titles: list[str]                       # channel titles, index 0 = channel 1
     units: list[UnitsConversion]            # every units object in stream order
     setups: dict[int, ChannelSetup]         # channel index -> first input setup seen (v29+ only)
-    n_channels: int = 0                     # recorded channels (from the header); 0 when unknown
+    n_channels: int = 0                     # channel slots (from the header); 0 when unknown
     parse_mode: str = "sequential"          # "sequential" (full grammar) or "scan" (legacy heuristics)
     trailer: bytes = b""                    # bytes after the channel titles, as stored
 
@@ -179,7 +179,9 @@ class ChartData:
 
     def channel_record(self, record: int, channel: int) -> Optional[ChannelRecordInfo]:
         r = self.records[record]
-        return r.channels[channel] if channel < len(r.channels) else None
+        if 0 <= channel < len(r.channels) and r.channels[channel].channel == channel:
+            return r.channels[channel]
+        return next((entry for entry in r.channels if entry.channel == channel), None)
 
 
 @dataclass(frozen=True)

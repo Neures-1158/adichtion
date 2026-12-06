@@ -120,7 +120,7 @@ class SynthRecord:
     start_utc: float = 1_700_000_000.0
     utc_offset_s: float = 3600.0
     comments: list[tuple[int, int, str]] = field(default_factory=list)   # (tick, channel or -1, text)
-    data: dict[int, np.ndarray] = field(default_factory=dict)            # channel -> samples (ticks long)
+    data: dict[int, np.ndarray] = field(default_factory=dict)            # active slot -> samples (ticks long)
     videos: Optional[tuple[str, float, float, float, float]] = None      # (file name, start, stop, video start, offset)
 
 
@@ -137,6 +137,8 @@ def build_blocks_stream(channels: Sequence[SynthChannel], records: Sequence[Synt
         prev_last = [0.0] * len(channels)
         for bi, bt in enumerate(_blocks_of(r)):
             for ci, c in enumerate(channels):
+                if ci not in r.data:
+                    continue
                 x = np.asarray(r.data[ci])[t0:t0 + bt]
                 packed = (ri, bi) not in tuple(c.unpacked_blocks)
                 index[(ri, bi, ci)] = (len(out), float(x.min()), float(x.max()))
@@ -213,6 +215,9 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
             t0 += bt
         out += counted(len(channels))
         for ci, c in enumerate(channels):
+            if blocks and (ri, 0, ci) not in block_index:
+                out += b"\x00"
+                continue
             dtag = DTYPE_TAG_BASE | (3 if c.is_float else 1)
             out += b"\x01" + struct.pack("<IiiII", ENTRY_TAG, 3 if v29 else 2, ci, 1 if v29 else 0x80000000, dtag)
             out += struct.pack("<iii", 1, 0, 1) + bytes(12) + struct.pack("<ii", 1, 0) + struct.pack("<q", tick_rate)

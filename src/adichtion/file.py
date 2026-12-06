@@ -332,16 +332,14 @@ class AdichtFile:
                     if _zero_copy_wanted(len(self._container.data), zero_copy) else None)
             self.zero_copy = view is not None       # None: not wanted, or no contiguous run: copy
             self._blocks: bytes | memoryview = view if view is not None else self._container.read_stream(self._blocks_entry)
+            ticks = [[b.ticks for b in r.blocks] for r in self.chart.records]
             if self.chart.parse_mode == "sequential":
                 subblocks = _subblocks_from_map(self._blocks, self.chart)
+                dtypes = [{c.channel: c.dtype for c in r.channels} for r in self.chart.records]
+                self.index = SubBlockIndex(subblocks, ticks, n_channels=self.chart.n_channels,
+                                           record_dtypes=dtypes)
             else:
-                subblocks = list(iter_subblocks(self._blocks))
-            dtypes = [c.dtype for c in self.chart.records[0].channels] if self.chart.records else None
-            self.index = SubBlockIndex(subblocks, [[b.ticks for b in r.blocks] for r in self.chart.records],
-                                       dtypes or None)
-            if self.chart.parse_mode == "sequential" and self.index.n_channels != self.chart.n_channels:
-                raise AdichtFormatError(f"{self.index.n_channels} channels of sample data for "
-                                        f"{self.chart.n_channels} channel entries")
+                self.index = SubBlockIndex(list(iter_subblocks(self._blocks)), ticks)
             self.videos = read_videos(self._container)
         except Exception:
             self._blocks = b""              # drop our own window first; the container releases its views
@@ -433,8 +431,7 @@ class AdichtFile:
         return self.chart.comments
 
     def has_data(self, channel: int) -> bool:
-        """False for a channel whose samples the file does not store: a calculated
-        channel of a Mac document (LabChart for Mac computed those when drawing)."""
+        """Whether a channel stores samples in any record of the file."""
         return self.index.has_data(channel)
 
     def channel_definition(self, channel: int) -> Optional[str]:
@@ -466,7 +463,7 @@ class AdichtFile:
         if cr is not None:
             return cr.units
         recs = self.chart.units
-        if len(recs) == self.n_channels:
+        if self.parse_mode == "scan" and len(recs) == self.n_channels:
             return recs[channel]
         return None
 
@@ -476,7 +473,7 @@ class AdichtFile:
         if channel in self._range_override:
             return self._range_override[channel]
         u = self.units_for(channel, record)
-        if u is not None and u.has_lsb and self.index.channel_dtype(channel) == "int16":
+        if u is not None and u.has_lsb and self.records[record]._channel_dtype(channel) == "int16":
             return u.lsb * 32768.0 / 1.024
         setup = self.chart.setups.get(channel)
         return setup.range_volts if setup else None
@@ -550,21 +547,17 @@ class AdichtFile:
         left, the block cache (and what the user's view has in it) is not disturbed.  A background
         warm-up of a file bigger than the cache would otherwise push out the blocks being looked at."""
         self._tls.n = getattr(self._tls, "n", 0) + 1
-        if self.mac is not None:
-            mb = self.index.get(record, block, channel)
-            if mb is None:
-                return np.zeros(0, dtype=np.int32)
-            key = mb.key
-        else:
-            sb = self.index.get(record, block, channel)
-            key = sb.index
+        sb = self.index.get(record, block, channel)
+        if sb is None:
+            return np.zeros(0, dtype=np.int32)
+        key = sb.key if self.mac is not None else sb.index
         hit = self._cache.get(key)
         if hit is not None:
             return hit
         if self.zero_copy:
             self._check_not_truncated()
         if self.mac is not None:
-            data = decode_mac_block(memoryview(self._blocks)[mb.offset: mb.offset + mb.length], mb)
+            data = decode_mac_block(memoryview(self._blocks)[sb.offset: sb.offset + sb.length], sb)
         else:
             data = decode_subblock(self._body(sb), sb)
         self._remember_summary(record, block, channel, data)
@@ -784,11 +777,17 @@ class Record:
         """This record's units object for ``channel`` (own or referenced)."""
         return self.file.units_for(channel, self.index)
 
+    def _channel_dtype(self, channel: int) -> str:
+        entry = self.file.channel_record(self.index, channel)
+        return entry.dtype if entry is not None else self.file.index.channel_dtype(channel)
+
     def value_label(self, channel: int) -> str:
         """Unit label matching :meth:`read`: the units name, ``"converted"`` (name
         not stored), ``"V"``, ``"counts"`` or ``""`` (calculated channel of unknown scale)."""
+        if self.samples_per_tick(channel) == 0:
+            return ""
         u = self.units(channel)
-        dtype = self.file.index.channel_dtype(channel)
+        dtype = self._channel_dtype(channel)
         if u is not None and u.enabled:
             return u.units or "converted"
         if (u is not None and u.has_lsb) or (dtype == "int16" and self.file.range_volts(channel, self.index) is not None):
@@ -817,7 +816,7 @@ class Record:
             data = self.file.decode_block(self.index, b, channel)
             out.append(data[max(s0, b0) - b0: min(s1, b1) - b0])
         if not out:
-            return np.zeros(0, dtype=np.float32 if self.file.index.channel_dtype(channel) == "float32" else np.int32)
+            return np.zeros(0, dtype=np.float32 if self._channel_dtype(channel) == "float32" else np.int32)
         return np.concatenate(out)
 
     def sample_at(self, channel: int, tick: int, units: bool = True) -> Optional[float]:
@@ -871,7 +870,7 @@ class Record:
         u = self.units(channel)
         if u is not None and u.has_lsb:
             return u.scale(x)
-        if self.file.index.channel_dtype(channel) == "int16":
+        if self._channel_dtype(channel) == "int16":
             info = self.file.channel_info(channel)
             vpc = info.volts_per_count
             if vpc is None:

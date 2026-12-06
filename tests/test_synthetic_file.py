@@ -201,3 +201,49 @@ def _refuse(f, max_rows):
         write_xlsx(f, [big], [0], "unused.xlsx")
     finally:
         rec.info.ticks = saved
+
+
+def test_disabled_channel_slots(tmp_path, capsys):
+    from adichtion.cli import main
+    from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
+
+    path = tmp_path / "sparse.adicht"
+    channels = [SynthChannel("Flow", units=("L/s", 2, 0)),
+                SynthChannel("Disabled"),
+                SynthChannel("Pes", dtype="float32", units=("cmH2O", 3, 5),
+                             unpacked_blocks=((0, 0),)),
+                SynthChannel("Aux")]
+    counts = np.arange(60, dtype=np.int16)
+    pressure = (1.5 * counts - 40).astype(np.float32)
+    records = [
+        SynthRecord(60, data={0: counts, 2: pressure}, comments=[(10, -1, "INSPI")]),
+        SynthRecord(60, data={2: pressure + 11, 3: -counts}, comments=[(20, 2, "EXPI")]),
+    ]
+    write_synthetic(path, channels, records, tick_rate=100)
+    with AdichtFile(path) as f:
+        assert f.parse_mode == "sequential"
+        assert f.channel_titles == ["Flow", "Disabled", "Pes", "Aux"]
+        assert [f.has_data(c) for c in range(4)] == [True, False, True, True]
+        assert [b.offset for b in f.index.subblocks] == [b.offset for b in f.walk_subblocks()]
+        assert f.channel_record(0, 1) is None
+        assert f.channel_record(0, 2).channel == 2
+        assert f.records[1].sample_rate_hz(0) == 0
+        assert f.records[1].read_raw(0).size == 0
+        assert f.decode_block(1, 0, 0).size == 0
+        assert f.records[1].value_label(0) == ""
+        assert f.records[1].comments[0].channel == 2
+        np.testing.assert_array_equal(f.records[0].read_raw(2), pressure)
+        np.testing.assert_array_equal(f.records[1].read_raw(3), -counts)
+        np.testing.assert_allclose(f.records[0].read(2), 3 * pressure * channels[2].stored_lsb + 5)
+    with pytest.raises(SystemExit) as checked:
+        main(["check", str(path)])
+    assert checked.value.code == 0
+    assert "VERDICT: match" in capsys.readouterr().out
+
+    export = tmp_path / "all.txt"
+    main(["export", str(path), "-o", str(export), "--format", "txt", "--all-records"])
+    first, second = export.read_text().split("Interval=")[1:]
+    assert "ChannelTitle=\tFlow\tPes\tAux" in first and "ChannelTitle=\tFlow\tPes\tAux" in second
+    assert "UnitName=\tL/s\tcmH2O\t" in first
+    assert "#* INSPI" in first and "#* EXPI" in second
+    assert "0.2\tnan\t" in second

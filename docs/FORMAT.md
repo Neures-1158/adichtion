@@ -187,7 +187,10 @@ Comment ids are global to the file and may have gaps (deleted comments).
 
 ### 3.4 Channel entries
 
-One per recorded channel, in channel order, in every record:
+One slot per configured channel, in channel order, in every record.
+An inactive slot in v29 occupies a single zero byte. It has no channel
+object or sample sub-blocks. The next entry retains its original channel index.
+An active slot starts with the entry below:
 
 | type | content |
 |---|---|
@@ -280,8 +283,8 @@ Trailer: v26 — 16 zero bytes; v29 — `int64` (≈ total raw sample bytes),
 ## 4. The `Blocks_0` stream: sample data
 
 `55 55 03 aa` (magic), then a chain of **sub-blocks**, one per
-`(record block, channel)`, block-major: block 0 → channel 1, 2, …; block 1 → …
-The §3.4 block index points at every sub-block; walking the chain gives the
+`(record block, active channel)`, block-major in channel-slot order. Blocks
+omit the inactive slots of their record. The §3.4 block index points at every sub-block; walking the chain gives the
 same positions (**consistent**).
 
 ### 4.1 Sub-block header (16 bytes)

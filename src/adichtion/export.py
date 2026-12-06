@@ -103,14 +103,13 @@ def table_plan(record: Record, channels: Sequence[int]) -> tuple[float, dict[int
     """The sampling rate of one table of ``channels`` from ``record``, and the channels it
     up-samples (channel -> its own rate).  Channels that share a rate keep it; with several
     rates the table has a row per tick and the slower channels are up-sampled the way
-    LabChart's own export does (:meth:`Record.read_ticks`)."""
+    LabChart's own export does (:meth:`Record.read_ticks`). Inactive slots do not affect the rate."""
     missing = [c + 1 for c in channels if not record.file.has_data(c)]
     if missing:
-        raise ValueError(f"channel(s) {', '.join(map(str, missing))} are not stored in this file "
-                         "(calculated channels of a LabChart for Mac document)")
-    rates = {c: record.sample_rate_hz(c) for c in channels}
+        raise ValueError(f"channel(s) {', '.join(map(str, missing))} are not stored in this file")
+    rates = {c: rate for c in channels if (rate := record.sample_rate_hz(c)) > 0}
     if len(set(rates.values())) <= 1:
-        return next(iter(rates.values())), {}
+        return next(iter(rates.values()), record.tick_rate_hz), {}
     return record.tick_rate_hz, {c: r for c, r in rates.items() if r != record.tick_rate_hz}
 
 
@@ -158,13 +157,16 @@ def _table(record: Record, selection: Selection, channels: Sequence[int], units:
     """``(time, columns, rate, row_of_tick)`` of one table (:func:`table_plan`)."""
     rate, up = table_plan(record, channels)
     start, stop = max(0, selection.start), min(selection.stop, record.ticks)
-    if up:
+    present = [c for c in channels if record.samples_per_tick(c) > 0]
+    if up or not present:
         t = np.arange(start, stop) / record.tick_rate_hz
-        cols = [record.read_ticks(c, start, stop, units=units) for c in channels]
+        cols = [record.read_ticks(c, start, stop, units=units) if c in present else np.full(len(t), np.nan)
+                for c in channels]
         return t, cols, rate, (lambda tick: tick - start)
-    c0 = channels[0]
+    c0 = present[0]
     t = record.time(start, stop, c0)
-    cols = [record.read(c, start, stop, units=units) for c in channels]
+    cols = [record.read(c, start, stop, units=units) if c in present else np.full(len(t), np.nan)
+            for c in channels]
     s0 = record.tick_to_sample(start, c0)
     return t, cols, rate, (lambda tick: record.tick_to_sample(tick, c0) - s0)
 
@@ -173,9 +175,10 @@ def table_rows(record: Record, selection: Selection, channels: Sequence[int]) ->
     """Rows the table of ``channels`` for ``selection`` has (:func:`table_plan`)."""
     _rate, up = table_plan(record, channels)
     start, stop = max(0, selection.start), min(selection.stop, record.ticks)
-    if up:
+    first = next((c for c in channels if record.samples_per_tick(c) > 0), None)
+    if up or first is None:
         return max(0, stop - start)
-    return max(0, record.tick_to_sample(stop, channels[0]) - record.tick_to_sample(start, channels[0]))
+    return max(0, record.tick_to_sample(stop, first) - record.tick_to_sample(start, first))
 
 
 def _comment_rows(record: Record, selection: Selection, row_of_tick) -> dict[int, list[str]]:

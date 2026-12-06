@@ -214,13 +214,14 @@ def cmd_check(a: argparse.Namespace) -> None:
                 sys.exit("MISMATCH: the block index of the Map stream and the Blocks_0 chain disagree")
         for rec in f.records:
             for ch in range(f.n_channels):
-                if not f.has_data(ch):
+                entry = f.channel_record(rec.index, ch)
+                if entry is None or entry.dtype == "none":
                     continue
                 # a Mac document's index holds the envelope of the signal before decimation:
                 # a decimated channel's samples lie inside it (MAC_FORMAT.md §3)
                 inside = f.kind == "mac" and f.index.decimation(rec.index, ch) > 1
                 t0 = 0
-                for b, blk in enumerate(f.channel_record(rec.index, ch).blocks):
+                for b, blk in enumerate(entry.blocks):
                     start, t0 = t0, t0 + blk.ticks
                     try:
                         x = f.decode_block(rec.index, b, ch, cache=False)    # each block once: no cache to fill
@@ -298,8 +299,7 @@ def cmd_export(a: argparse.Namespace) -> None:
         channels = _parse_channels(a.channels, f.n_channels)
         missing = [c + 1 for c in channels if not f.has_data(c)]
         if a.channels and missing:
-            sys.exit(f"error: channel(s) {', '.join(map(str, missing))} are not stored in this file "
-                     "(calculated channels of a LabChart for Mac document)")
+            sys.exit(f"error: channel(s) {', '.join(map(str, missing))} are not stored in this file")
         channels = [c for c in channels if f.has_data(c)]
         if a.range_volts:
             for item in a.range_volts:
@@ -376,6 +376,9 @@ def cmd_verify(a: argparse.Namespace) -> None:
         channels = _parse_channels(a.channels, f.n_channels)
         if len(channels) != vals.shape[1]:
             sys.exit(f"error: export has {vals.shape[1]} value columns but {len(channels)} channels were selected")
+        missing = [c + 1 for c in channels if rec.samples_per_tick(c) == 0]
+        if missing:
+            sys.exit(f"error: channel(s) {', '.join(map(str, missing))} have no samples in record {a.record}")
         rate = rec.sample_rate_hz(channels[0])
         start = int(round(t[0] * rate))
         stop = start + len(t)
