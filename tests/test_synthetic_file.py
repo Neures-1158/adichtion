@@ -247,3 +247,37 @@ def test_disabled_channel_slots(tmp_path, capsys):
     assert "UnitName=\tL/s\tcmH2O\t" in first
     assert "#* INSPI" in first and "#* EXPI" in second
     assert "0.2\tnan\t" in second
+
+
+def test_channel_sampled_slower_than_the_record(tmp_path, capsys):
+    """A channel at 1/d of the tick rate keeps its own, fewer blocks (LabChart for
+    Windows: e.g. 100 Hz force channels beside 4 kHz flow)."""
+    from adichtion.cli import main
+    from adichtion.synth import BLOCK_TICKS, SynthChannel, SynthRecord, write_synthetic
+
+    path = tmp_path / "mixed.adicht"
+    d = 40
+    ticks = 2 * BLOCK_TICKS + 4600
+    fast = (np.arange(ticks) % 2000 - 1000).astype(np.int32)
+    slow = (np.arange(-(-ticks // d)) % 300).astype(np.int32)
+    channels = [SynthChannel("Flow"), SynthChannel("Force", decimation=d)]
+    records = [SynthRecord(ticks, data={0: fast, 1: slow}, comments=[(100, -1, "INSPI")])]
+    write_synthetic(path, channels, records, tick_rate=4000)
+    with AdichtFile(path) as f:
+        assert f.parse_mode == "sequential"
+        rec = f.records[0]
+        assert rec.sample_rate_hz(0) == 4000 and rec.sample_rate_hz(1) == 100
+        assert len(f.index.channel_subblocks(0, 0)) == 3 and len(f.index.channel_subblocks(0, 1)) == 1
+        np.testing.assert_array_equal(rec.read_raw(0), fast)
+        np.testing.assert_array_equal(rec.read_raw(1), slow)
+        np.testing.assert_array_equal(rec.read_raw(1, 4000, 8000), slow[100:200])
+        assert len(rec.read_ticks(1)) == ticks
+        t0, t1, _, _ = rec.block_envelope(1)
+        assert t0[0] == 0 and t1[-1] == ticks / 4000
+    with pytest.raises(SystemExit) as checked:
+        main(["check", str(path)])
+    assert checked.value.code == 0
+    capsys.readouterr()
+    export = tmp_path / "mixed.txt"
+    main(["export", str(path), "-o", str(export), "--format", "txt"])
+    assert "ChannelTitle=\tFlow\tForce" in export.read_text()

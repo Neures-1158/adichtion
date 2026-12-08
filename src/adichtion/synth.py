@@ -102,6 +102,7 @@ class SynthChannel:
     range_volts: float = 10.0               # int16 channels: LSB = range * 1.024 / 32768
     unpacked_blocks: Sequence[tuple[int, int]] = ()     # (record, block) pairs written unpacked (float only)
     lsb: Optional[float] = None             # float32 channels: scale of the stored values (default 2**-15)
+    decimation: int = 1                     # sample every d-th tick: the channel has its own, longer blocks
 
     @property
     def is_float(self) -> bool:
@@ -128,23 +129,31 @@ def _blocks_of(r: SynthRecord) -> list[int]:
     return [min(BLOCK_TICKS, r.ticks - t) for t in range(0, r.ticks, BLOCK_TICKS)]
 
 
+def _channel_blocks(r: SynthRecord, c: SynthChannel) -> list[int]:
+    """Sample counts of a channel's blocks: BLOCK_TICKS of its own samples each."""
+    if c.decimation == 1:
+        return _blocks_of(r)
+    n = -(-r.ticks // c.decimation)
+    return [min(BLOCK_TICKS, n - s) for s in range(0, n, BLOCK_TICKS)]
+
+
 def build_blocks_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRecord]):
     """Return ``(stream bytes, index)`` where ``index[(record, block, channel)] = (offset, min, max)``."""
     out = bytearray(BLOCKS_MAGIC)
     index: dict[tuple[int, int, int], tuple[int, float, float]] = {}
     for ri, r in enumerate(records):
-        t0 = 0
         prev_last = [0.0] * len(channels)
-        for bi, bt in enumerate(_blocks_of(r)):
+        for bi in range(len(_blocks_of(r))):
             for ci, c in enumerate(channels):
-                if ci not in r.data:
+                sizes = _channel_blocks(r, c)
+                if ci not in r.data or bi >= len(sizes):
                     continue
-                x = np.asarray(r.data[ci])[t0:t0 + bt]
+                s0 = sum(sizes[:bi])
+                x = np.asarray(r.data[ci])[s0:s0 + sizes[bi]]
                 packed = (ri, bi) not in tuple(c.unpacked_blocks)
                 index[(ri, bi, ci)] = (len(out), float(x.min()), float(x.max()))
                 out += subblock(x, c.is_float, packed, prev_last[ci])
                 prev_last[ci] = float(x[-1]) if c.is_float else 0.0
-            t0 += bt
     return bytes(out), index
 
 
@@ -220,7 +229,8 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
                 continue
             dtag = DTYPE_TAG_BASE | (3 if c.is_float else 1)
             out += b"\x01" + struct.pack("<IiiII", ENTRY_TAG, 3 if v29 else 2, ci, 1 if v29 else 0x80000000, dtag)
-            out += struct.pack("<iii", 1, 0, 1) + bytes(12) + struct.pack("<ii", 1, 0) + struct.pack("<q", tick_rate)
+            out += struct.pack("<iii", 1, 0, 1) + bytes(12) + struct.pack("<ii", 1, 0)
+            out += struct.pack("<q", tick_rate // c.decimation)
             if ci in units_ids:
                 out += struct.pack("<I", units_ids[ci])
             else:
@@ -235,9 +245,10 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
                     setup_ids[ci] = next_id
                     out += struct.pack("<Ii", NEW_OBJECT | next_id, 2) + tagged("ChannelDataSource") + tagged(_channel_xml(ci, c, tick_rate))
                     next_id += 1
-            out += struct.pack("<qiii", r.ticks, ri, BLOCK_TICKS, BLOCK_TICKS)
-            out += counted(len(blocks))
-            for bi, bt in enumerate(blocks):
+            sizes = _channel_blocks(r, c)
+            out += struct.pack("<qiii", sum(sizes), ri, BLOCK_TICKS, BLOCK_TICKS)
+            out += counted(len(sizes))
+            for bi, bt in enumerate(sizes):
                 off, mn, mx = block_index[(ri, bi, ci)]
                 out += struct.pack("<IqiiffQ", dtag, 0, bt, 0, mn, mx, off)
         first_block += len(blocks)

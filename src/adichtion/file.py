@@ -32,12 +32,12 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 
 from .blocks import (BLOCK_TICKS, FLAG_32BIT, FLAG_PACKED, FLAG_UNPACKED, HEADER_SIZE, BlocksFormatError,
-                     SubBlock, SubBlockIndex, decode_subblock, iter_subblocks)
+                     ChannelSubBlockIndex, SubBlock, SubBlockIndex, decode_subblock, iter_subblocks)
 from .chartdata import parse_chart_data
 from .container import AdichtContainer, AdichtFormatError
 from .decimate import minmax_envelope, upsample_like_labchart
@@ -235,12 +235,38 @@ def _subblocks_from_map(blocks: bytes | memoryview, chart: ChartData) -> list[Su
     return out
 
 
-def _fill_subblocks_from_map(view: memoryview, chart: ChartData, out: list[SubBlock]) -> None:
+def _map_order(chart: ChartData) -> Iterator[tuple[RecordInfo, int, ChannelRecordInfo]]:
+    """``(record, block, channel entry)`` in the order the sub-blocks are stored: record,
+    block, channel.  A slower channel has fewer blocks and drops out of the later ones."""
     for rec in chart.records:
-        for b in range(len(rec.blocks)):
+        for b in range(max((len(ch.blocks) for ch in rec.channels), default=0)):
             for ch in rec.channels:
-                out.append(subblock_at(view, ch.blocks[b].offset, len(out),
-                                       f"block index of record {rec.index + 1} channel {ch.channel + 1} block {b + 1}"))
+                if b < len(ch.blocks):
+                    yield rec, b, ch
+
+
+def _fill_subblocks_from_map(view: memoryview, chart: ChartData, out: list[SubBlock]) -> None:
+    for rec, b, ch in _map_order(chart):
+        out.append(subblock_at(view, ch.blocks[b].offset, len(out),
+                               f"block index of record {rec.index + 1} channel {ch.channel + 1} block {b + 1}"))
+
+
+def _index_from_map(blocks: bytes | memoryview, chart: ChartData) -> ChannelSubBlockIndex:
+    """The sub-block index from the Map stream's per-channel block index (each
+    channel with its own blocks and sampling rate)."""
+    found = iter(_subblocks_from_map(blocks, chart))
+    subblocks: dict[tuple[int, int], list[SubBlock]] = {}
+    ticks: dict[tuple[int, int], list[int]] = {}
+    spt: dict[tuple[int, int], float] = {}
+    for rec in chart.records:
+        for ch in rec.channels:
+            subblocks[(rec.index, ch.channel)] = []
+            spt[(rec.index, ch.channel)] = ch.tick_rate_hz / rec.tick_rate_hz
+            ticks[(rec.index, ch.channel)] = [blk.ticks for blk in ch.blocks]
+    for rec, b, ch in _map_order(chart):
+        subblocks[(rec.index, ch.channel)].append(next(found))
+    dtypes = [{c.channel: c.dtype for c in r.channels} for r in chart.records]
+    return ChannelSubBlockIndex(chart.n_channels, subblocks, spt, ticks, dtypes)
 
 
 def subblock_at(view: memoryview, off: int, index: int = 0, what: str = "block index") -> SubBlock:
@@ -334,10 +360,7 @@ class AdichtFile:
             self._blocks: bytes | memoryview = view if view is not None else self._container.read_stream(self._blocks_entry)
             ticks = [[b.ticks for b in r.blocks] for r in self.chart.records]
             if self.chart.parse_mode == "sequential":
-                subblocks = _subblocks_from_map(self._blocks, self.chart)
-                dtypes = [{c.channel: c.dtype for c in r.channels} for r in self.chart.records]
-                self.index = SubBlockIndex(subblocks, ticks, n_channels=self.chart.n_channels,
-                                           record_dtypes=dtypes)
+                self.index = _index_from_map(self._blocks, self.chart)
             else:
                 self.index = SubBlockIndex(list(iter_subblocks(self._blocks)), ticks)
             self.videos = read_videos(self._container)
@@ -586,8 +609,7 @@ class AdichtFile:
         with self._summaries_lock:
             store = self._summaries.get(key)
             if store is None:
-                ticks = np.cumsum([0] + rec.block_ticks)
-                bounds = np.array([rec.tick_to_sample(int(t), channel) for t in ticks], dtype=np.int64)
+                bounds = rec.block_sample_bounds(channel)
                 store = self._summaries[key] = _ChannelSummaries(bounds)
         return store
 
@@ -758,6 +780,14 @@ class Record:
     def n_samples(self, channel: int) -> int:
         return self.tick_to_sample(self.ticks, channel)
 
+    def block_sample_bounds(self, channel: int) -> np.ndarray:
+        """First sample of each of the channel's blocks, then its sample count."""
+        index = self.file.index
+        if hasattr(index, "sample_bounds"):
+            return index.sample_bounds(self.index, channel)
+        ticks = np.cumsum([0] + self.block_ticks)
+        return np.array([self.tick_to_sample(int(t), channel) for t in ticks], dtype=np.int64)
+
     def tick_to_sample(self, tick: int, channel: int) -> int:
         """Number of the channel's samples before ``tick`` (each format's own rule)."""
         return self.file.index.tick_to_sample(self.index, channel, tick)
@@ -804,11 +834,9 @@ class Record:
     def _read_samples(self, channel: int, s0: int, s1: int) -> np.ndarray:
         """Stored values of samples ``[s0, s1)``."""
         out: list[np.ndarray] = []
-        tick0 = 0
-        for b, bt in enumerate(self.block_ticks):
-            b0 = self.tick_to_sample(tick0, channel)
-            b1 = self.tick_to_sample(tick0 + bt, channel)
-            tick0 += bt
+        bounds = self.block_sample_bounds(channel)
+        for b in range(len(bounds) - 1):
+            b0, b1 = int(bounds[b]), int(bounds[b + 1])
             if b1 <= s0:
                 continue
             if b0 >= s1:

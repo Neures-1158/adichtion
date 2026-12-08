@@ -131,7 +131,7 @@ def test_a_failed_open_closes_the_mapping(synthetic, monkeypatch):
         raise ValueError("index is bad")
 
     monkeypatch.setattr(file_mod, "AdichtContainer", Spy)
-    monkeypatch.setattr(file_mod, "SubBlockIndex", boom)
+    monkeypatch.setattr(file_mod, "ChannelSubBlockIndex", boom)
     with pytest.raises(ValueError, match="index is bad"):
         AdichtFile(synthetic["path"], zero_copy=True)
     assert seen and seen[0].data.closed

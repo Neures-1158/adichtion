@@ -10,6 +10,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Read .adicht records with disabled channel slots while preserving channel
   numbers, calibrated samples and comments. Exports keep the column layout
   across records and leave missing samples as NaN.
+- Read .adicht files whose channels have different sampling rates (for
+  example 100 Hz beside 4 kHz). Each channel keeps its own blocks. These files
+  used to fail with "N sub-blocks cannot be divided over M blocks".
+- Accept records that list fewer channel slots than the file header.
 
 ## [1.1.0] – 2026-11-17
 

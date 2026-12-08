@@ -340,10 +340,19 @@ artefact of the wrong sample order.
 
 ### 4.4 Sample rates
 
-All channels seen so far are sampled at the tick rate (16000 samples per
-16000-tick block, and the channel entry says so). The ADI SDK allows
-per-channel rates; the reader derives a channel's rate from
-`samples / ticks` of its sub-blocks.
+Most channels are sampled at the tick rate (16000 samples per 16000-tick
+block). LabChart for Windows also stores channels at 1/d of the tick rate
+(seen: 100 Hz force channels beside 4 kHz channels, d = 40). Such a channel's
+entry gives its own rate, and its sample count as `ticks`, and its block index
+has its own blocks of up to 16000 of *its* samples: one block where the
+record has four. Its `n_ticks` per block entry count its samples too. The
+reader keeps them in record ticks (× d). In the `Blocks_0` chain, block *b*
+of the slow channel sits with block *b* of the others and drops out once it
+has no more blocks. Sample *k* is taken at tick `k·d`, so `ceil(tick / d)`
+samples precede `tick`.
+
+The channel list of a record may also be shorter than the header's channel
+count: the slots after the last one in use are then left out.
 
 ### 4.5 Calculated channels
 

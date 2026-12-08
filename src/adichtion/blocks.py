@@ -371,3 +371,66 @@ class SubBlockIndex:
     def has_data(self, channel: int) -> bool:
         """Whether the channel stores samples in at least one record."""
         return channel in self._stored_channels
+
+
+class ChannelSubBlockIndex:
+    """Maps ``(record, block, channel)`` to sub-blocks from the Map stream's per-channel
+    block index.  Each channel keeps its own blocks: a channel sampled at 1/d of the
+    record's tick rate fills fewer, longer blocks than the others."""
+
+    def __init__(self, n_channels: int, subblocks: dict[tuple[int, int], list[SubBlock]],
+                 samples_per_tick: dict[tuple[int, int], float], block_ticks: dict[tuple[int, int], list[int]],
+                 record_dtypes: Sequence[dict[int, str]]):
+        self.n_channels = n_channels
+        self._subblocks = subblocks
+        self._spt = samples_per_tick
+        self.subblocks = sorted((sb for sbs in subblocks.values() for sb in sbs), key=lambda sb: sb.offset)
+        self._stored_channels = {ch for (_r, ch), sbs in subblocks.items() if sbs}
+        self._dtypes: dict[int, str] = {}
+        for (r, ch), sbs in subblocks.items():
+            if record_dtypes[r].get(ch) == "float32":
+                sbs[:] = [replace(sb, flags=sb.flags | FLAG_32BIT, n_samples=sb.body_size // 4)
+                          if not sb.is_packed and not sb.is_float else sb for sb in sbs]
+            if sbs:
+                kind = "float32" if any(sb.is_float for sb in sbs) else "int16"
+                if self._dtypes.get(ch) != "float32":
+                    self._dtypes[ch] = kind
+        self._bounds = {key: np.concatenate([[0], np.cumsum([sb.n_samples for sb in sbs])]).astype(np.int64)
+                        for key, sbs in subblocks.items()}
+        for (r, ch), sbs in subblocks.items():
+            for b, (sb, ticks) in enumerate(zip(sbs, block_ticks[(r, ch)])):
+                if sb.n_samples <= 0 or ticks <= 0 or (sb.n_samples % ticks and ticks % sb.n_samples):
+                    raise BlocksFormatError(
+                        f"record {r} block {b} channel {ch}: {sb.n_samples} samples for {ticks} ticks")
+
+    def get(self, record: int, block: int, channel: int) -> Optional[SubBlock]:
+        sbs = self._subblocks.get((record, channel))
+        return sbs[block] if sbs is not None and 0 <= block < len(sbs) else None
+
+    def channel_subblocks(self, record: int, channel: int) -> list[SubBlock]:
+        return list(self._subblocks.get((record, channel), []))
+
+    def channel_dtype(self, channel: int) -> str:
+        return self._dtypes.get(channel, "none")
+
+    def has_data(self, channel: int) -> bool:
+        return channel in self._stored_channels
+
+    def samples_per_tick(self, record: int, channel: int) -> float:
+        return self._spt.get((record, channel), 0.0) if (record, channel) in self._subblocks else 0.0
+
+    def tick_to_sample(self, record: int, channel: int, tick: int) -> int:
+        """Samples before ``tick``.  A channel kept at every *d*-th tick has its
+        sample *k* at tick ``k * d``, so ``ceil(tick / d)`` of them."""
+        spt = self.samples_per_tick(record, channel)
+        if spt == 0:
+            return 0
+        if spt < 1.0:
+            d = int(round(1.0 / spt))
+            return -(-int(tick) // d)
+        return int(round(tick * spt))
+
+    def sample_bounds(self, record: int, channel: int) -> np.ndarray:
+        """First sample of every block of the channel, then the sample count."""
+        b = self._bounds.get((record, channel))
+        return b.copy() if b is not None else np.zeros(1, dtype=np.int64)

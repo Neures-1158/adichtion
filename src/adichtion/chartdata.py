@@ -250,7 +250,10 @@ def _parse_channel_entry(c: _Cursor, record: RecordInfo, n_data_blocks: int, obj
     block_ticks = c.i32()
     samples_per_block = c.i32()
     nb = c.counted("channel block index")
-    if nb != n_data_blocks:
+    # a channel sampled slower than the record keeps its own, coarser block grid
+    ratio = record.tick_rate_hz / rate if rate > 0 else 0.0
+    slower = ratio > 1.0 and abs(ratio - round(ratio)) < 1e-9
+    if nb != n_data_blocks and not slower:
         raise ChartDataError(f"channel {channel} of record {record.index}: block index has {nb} entries, "
                              f"the record {n_data_blocks} blocks")
     blocks: list[ChannelBlock] = []
@@ -263,6 +266,8 @@ def _parse_channel_entry(c: _Cursor, record: RecordInfo, n_data_blocks: int, obj
         offset = c.i64()
         if btag & 0xFFFF0000 != DTYPE_TAG_BASE or offset < 0:
             raise ChartDataError(f"block index entry of channel {channel} at {c.o - 36} is malformed")
+        if slower:                           # stored in the channel's samples; kept in record ticks
+            n_ticks = n_ticks * int(round(ratio))
         blocks.append(ChannelBlock(ticks=n_ticks, min=mn, max=mx, offset=offset,
                                    dtype="float32" if btag & 0x2 else "int16"))
     return ChannelRecordInfo(channel=channel, record=record.index, dtype=dtype, tick_rate_hz=float(rate),
@@ -318,7 +323,7 @@ def _parse_record(c: _Cursor, index: int, n_channels: int, objects: _Objects) ->
     rec.blocks, rec.comments = _parse_block_list_at(c, rec)
     n_data_blocks = sum(1 for b in rec.blocks if b.ticks > 0)
     n = c.counted("channel list")
-    if n != n_channels:
+    if n > n_channels:          # slots after the last one in use may be left out
         raise ChartDataError(f"record {index} lists {n} channels, the header {n_channels}")
     for i in range(n):
         if c.raw(1) == b"\x00":               # an inactive slot has no channel object or samples
